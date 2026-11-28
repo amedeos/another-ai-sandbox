@@ -3,19 +3,63 @@
 # Native installer (npm is deprecated, Node.js no longer required at runtime)
 # Auth: ANTHROPIC_API_KEY env var or OAuth via ~/.claude/
 # =============================================================================
+
+# The native installer writes into $HOME/.local, and at runtime /home/agent is
+# a tmpfs.  Podman fills that tmpfs with whatever the image itself keeps under
+# /home/agent, at every start, so an installer left there would put a ~400 MB
+# copy of Claude Code in the memory of every session, and deleting it in a
+# later layer would not shrink the image.  So the installer runs in a stage of
+# its own, which is thrown away, and only the binary is copied out of it:
+# whatever else the installer writes never reaches the image at all.
+FROM localhost/agent-base:latest AS installer
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# ai-sandbox-build passes a new value on every build, so that a rebuild runs
+# the installer again instead of reusing a cached, older release: Claude Code
+# does not update itself in the image (see DISABLE_AUTOUPDATER below).
+ARG INSTALLER_CACHEBUST=
+
+# As agent, so the installer behaves as it would for a real user.  The binary
+# keeps the installer's own layout, versions/<version>: `claude doctor` counts
+# the launcher as a native install only when it links into a claude/versions/
+# directory (see entrypoint.sh).
+# Downloaded to a file rather than piped: a retried download on a pipe would
+# hand bash the partial script followed by the whole one.
+USER agent
+RUN curl -fsSL --retry 3 --retry-delay 2 -o /tmp/claude-install.sh https://claude.ai/install.sh \
+    && bash /tmp/claude-install.sh \
+    && target="$(readlink -f /home/agent/.local/bin/claude)" \
+    && if [[ "${target%/*}" != */claude/versions || ! -f "$target" ]]; then \
+           echo "unexpected launcher target: ${target}" >&2; exit 1; \
+       fi \
+    && mkdir -p /home/agent/claude-dist/versions \
+    && mv "$target" /home/agent/claude-dist/versions/ \
+    && chmod 755 "/home/agent/claude-dist/versions/${target##*/}"
+
 FROM localhost/agent-base:latest
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-# Install as agent so the installer sets up ~/.local/bin/claude
-USER agent
-RUN curl -fsSL https://claude.ai/install.sh | bash
-
-# Move entire installation to /opt so it survives the tmpfs on /home/agent
 USER root
-RUN cp -rL /home/agent/.local /opt/claude-local \
-    && chmod -R 755 /opt/claude-local/bin \
-    && ln -sf /opt/claude-local/bin/claude /usr/local/bin/claude
+COPY --from=installer --chown=root:root /home/agent/claude-dist/ /opt/claude-local/share/claude/
+# Exactly one version is copied; with more, ln fails on a target that is not a
+# directory instead of picking one.
+RUN ln -sf /opt/claude-local/share/claude/versions/* /usr/local/bin/claude
+
+# An update would be downloaded into ~/.local, i.e. the tmpfs: ~400 MB of the
+# session's memory, gone when the session ends, and never run, since the
+# agent exiting ends the container too.  A newer Claude Code comes with the
+# next `ai-sandbox --build` instead (INSTALLER_CACHEBUST above).
+# This also stops plugin and marketplace updates inside sessions.
+# FORCE_AUTOUPDATE_PLUGINS would bring them back, but it overrides the user's
+# own opt-outs too (autoUpdates false, DISABLE_UPDATES), and the updated
+# plugin code lands in ~/.claude, mounted from the host, whose Claude Code then
+# runs it outside any sandbox.  Plugins therefore update when Claude Code runs
+# on the host, under the user's own settings.  claude-vertex's config
+# directory is the sandbox's own, so there they update only by hand
+# (`/plugin marketplace update`, then `claude plugin update`).
+ENV DISABLE_AUTOUPDATER=1
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 755 /usr/local/bin/entrypoint.sh

@@ -13,9 +13,10 @@ Rootless Podman containers for running AI coding agents (Claude Code, Claude Cod
 podman build --format docker --tag localhost/agent-base:latest --file base/Containerfile base/
 # or, instead of the line above, with the optional PrusaSlicer layer (off by default; install.sh asks)
 podman build --format docker --build-arg WITH_PRUSASLICER=1 --tag localhost/agent-base:latest --file base/Containerfile base/
-podman build --format docker --tag localhost/agent-claude:latest --file claude-code/Containerfile claude-code/
+# claude and cursor: a new INSTALLER_CACHEBUST re-runs the installer stage (ai-sandbox-build passes one on every build)
+podman build --format docker --build-arg INSTALLER_CACHEBUST=$(date +%s) --tag localhost/agent-claude:latest --file claude-code/Containerfile claude-code/
 podman build --format docker --tag localhost/agent-codex:latest --file codex/Containerfile codex/
-podman build --format docker --tag localhost/agent-cursor:latest --file cursor-agent/Containerfile cursor-agent/
+podman build --format docker --build-arg INSTALLER_CACHEBUST=$(date +%s) --tag localhost/agent-cursor:latest --file cursor-agent/Containerfile cursor-agent/
 podman build --format docker --tag localhost/agent-opencode:latest --file opencode/Containerfile opencode/
 ```
 
@@ -70,13 +71,13 @@ There are three main Bash scripts, two Python scripts, and a BPF subsystem:
 
 - **`bpf/`** — eBPF LSM command blocker. `block_commands.bpf.c` hooks `bprm_check_security` (binary-only rules, blocks before exec) and uses a tracepoint (binary+arg rules, kills after exec). `loader.c` is the userspace loader using libbpf skeletons. Blocking is scoped to a container's cgroup v2.
 
-**Container image hierarchy:** `base/Containerfile` (Fedora 45 + tooling) → agent-specific Containerfiles (`claude-code/`, `codex/`, `cursor-agent/`, `opencode/`) each `FROM localhost/agent-base:latest`. Nothing an agent needs at runtime may live under `/home/agent`, which is replaced by a tmpfs: installers that write there (`claude-code/`, `cursor-agent/`) are copied to `/opt` at build time, while npm global installs (`codex/`, `opencode/`) already land outside it.
+**Container image hierarchy:** `base/Containerfile` (Fedora 45 + tooling) → agent-specific Containerfiles (`claude-code/`, `codex/`, `cursor-agent/`, `opencode/`) each `FROM localhost/agent-base:latest`. Nothing an agent needs at runtime may live under `/home/agent`, which is replaced by a tmpfs, and nothing else may be left there either. Podman fills that tmpfs with whatever the image keeps under `/home/agent`, at every start, so a leftover costs every session its size in memory: Claude Code's installer output did, at ~400 MB. Installers that write there (`claude-code/`, `cursor-agent/`) therefore run as `agent` in a build stage of their own, and only their result is copied into `/opt` of the final image. Deleting it in a later layer would not shrink the image, and a thrown-away stage keeps every other side effect of the installer out of the image as well. npm global installs (`codex/`, `opencode/`) already land outside `/home/agent`. CI checks that `/home/agent` stays nearly empty in every agent image. `~/.local` itself must stay a writable directory of the tmpfs, because Claude Code writes its lock files and a `.desktop` entry under it. `claude-code/entrypoint.sh` links only `~/.local/bin/claude`, which is where a native install keeps its launcher, and links it straight to `/opt/claude-local/share/claude/versions/<version>`: `claude doctor` reads that one link and expects a `claude/versions/` directory. The claude image sets `DISABLE_AUTOUPDATER=1`, because an update would only be downloaded into the tmpfs. Do not add `FORCE_AUTOUPDATE_PLUGINS`: it would bring back plugin updates by also overriding the user's own update opt-outs, and the updated plugin code would land in the host's `~/.claude`. Claude Code updates come from rebuilding instead: `ai-sandbox-build` passes a new `INSTALLER_CACHEBUST` to the claude and cursor builds, so each build runs the installer stage again. Cursor Agent's own self-update is left as it is: whatever it downloads in a session goes to the tmpfs.
 
 ## CI
 
 Two GitHub Actions workflows on push/PR to `main`:
 - **Lint** (`lint.yml`): ShellCheck on all `.sh`/`.bash` files + `ai-sandbox` + `ai-sandbox-build` + `base/ai-sandbox-supervise`; `py_compile` and `ruff` on `web/ai-sandbox-web` and `ai-sandbox-login-relay` (Python, which must stay out of the ShellCheck sweep), and `test/test_login_relay.sh`; Hadolint on all Containerfiles
-- **Build** (`build.yml`): Builds all images with Podman, runs smoke tests (`--version` on each agent image, `login status` on codex to prove a subcommand still parses after the entrypoint's options, and that the installed codex lists `--no-daemon`, `zellij --version` and `uv --version` in the base image, and `ai-sandbox-supervise` passthrough); also builds the base a second time with `WITH_PRUSASLICER=1` and slices a cube in it headless, and checks that the default build has no PrusaSlicer
+- **Build** (`build.yml`): Builds all images with Podman, runs smoke tests (`--version` on each agent image, claude and cursor under a session's `--read-only`/tmpfs flags, a check that each agent image keeps under 1 MB in `/home/agent`, `login status` on codex to prove a subcommand still parses after the entrypoint's options, and that the installed codex lists `--no-daemon`, `zellij --version` and `uv --version` in the base image, and `ai-sandbox-supervise` passthrough); also builds the base a second time with `WITH_PRUSASLICER=1` and slices a cube in it headless, and checks that the default build has no PrusaSlicer
 
 ## Git Policy
 

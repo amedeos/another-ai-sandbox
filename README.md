@@ -18,7 +18,8 @@ ai-sandbox/
 │   ├── Makefile               # Build system for BPF program and loader
 │   └── README.md              # BPF component documentation
 ├── claude-code/
-│   └── Containerfile          # Claude Code (native installer + npm fallback)
+│   ├── Containerfile          # Claude Code (native installer in a build stage, binary in /opt)
+│   └── entrypoint.sh          # Links the launcher into ~/.local/bin, then hands off to the supervisor
 ├── codex/
 │   ├── Containerfile          # OpenAI Codex CLI
 │   └── entrypoint.sh          # Runs Codex without its daemon and with the container as its sandbox
@@ -254,7 +255,11 @@ DNS="1.1.1.1"          # Default DNS (override with --dns or AI_SANDBOX_DNS)
 
 ### Claude Code
 
-Installed via the [native installer](https://claude.ai/install.sh) (npm is deprecated and no longer used). Two authentication methods are supported:
+Installed via the [native installer](https://claude.ai/install.sh) (npm is deprecated and no longer used). The installer runs in a build stage of its own, and only the binary is copied into the image, under `/opt/claude-local/share/claude/versions/`. That keeps `/home/agent` empty in the image, which matters because podman copies whatever is there into each session's tmpfs, that is, into its memory.
+
+Claude Code is not updated inside a session: the image sets `DISABLE_AUTOUPDATER=1`. An update would only be downloaded into the tmpfs, using ~400 MB of the session's memory, and it would never run, because the container ends when Claude Code exits. A newer version arrives with the next rebuild (`ai-sandbox --build claude`, or `all`), which always runs the installer again. The same setting stops plugin and marketplace updates inside sessions. With `claude`, those happen when Claude Code runs on the host, under your own update settings. `claude-vertex` has a config directory of its own, which no Claude Code on the host uses, so its plugins update only by hand: `/plugin marketplace update <name>` refreshes a marketplace, and `claude plugin update <plugin>@<marketplace>` then updates an installed plugin.
+
+Two authentication methods are supported:
 
 - **API key**: set `ANTHROPIC_API_KEY` in your environment or in `~/.config/ai-sandbox/env`
 - **OAuth (Pro/Max subscription)**: run `claude login` on the host first, then `~/.claude/` is automatically mounted into the container
@@ -304,7 +309,7 @@ The startup banner shows both, and flags an image built before them: rebuild it 
 
 ### Cursor Agent
 
-Installed via the official `cursor.com/install` script. The installation is copied to `/opt/cursor-agent` at build time so that it survives the tmpfs mount on `/home/agent` at runtime. Authenticates through `CURSOR_API_KEY` or via `~/.config/cursor/` (bind-mounted read-write into the container). The `~/.config/cursor/` directory is created automatically by `install.sh` if it doesn't exist.
+Installed via the official `cursor.com/install` script, in a build stage of its own. Only the installation is copied into the image, at `/opt/cursor-agent`, so that it survives the tmpfs mount on `/home/agent` at runtime and nothing is left under `/home/agent` to be copied into each session's memory. Both of the installer's names, `cursor-agent` and `agent`, are linked in `/usr/local/bin`. Cursor Agent's own self-update is left as it is, so whatever it downloads in a session lands in the tmpfs and is gone at exit. Authenticates through `CURSOR_API_KEY` or via `~/.config/cursor/` (bind-mounted read-write into the container). The `~/.config/cursor/` directory is created automatically by `install.sh` if it doesn't exist.
 
 ### opencode
 
