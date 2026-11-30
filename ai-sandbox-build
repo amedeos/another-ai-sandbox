@@ -189,8 +189,14 @@ build_base() {
     fi
 }
 
+# The claude and cursor images install their agent in a stage that is thrown
+# away, and Claude Code does not update itself in the image
+# (DISABLE_AUTOUPDATER).  A new INSTALLER_CACHEBUST on every build makes that
+# stage run again, so that each build fetches the current release instead of
+# reusing a cached one.
 build_claude() {
-    build_image "claude-code" "${DATA_DIR}/claude-code" "localhost/agent-claude:latest"
+    build_image "claude-code" "${DATA_DIR}/claude-code" "localhost/agent-claude:latest" \
+        --build-arg "INSTALLER_CACHEBUST=$(date +%s)"
 }
 
 build_codex() {
@@ -198,7 +204,8 @@ build_codex() {
 }
 
 build_cursor() {
-    build_image "cursor-agent" "${DATA_DIR}/cursor-agent" "localhost/agent-cursor:latest"
+    build_image "cursor-agent" "${DATA_DIR}/cursor-agent" "localhost/agent-cursor:latest" \
+        --build-arg "INSTALLER_CACHEBUST=$(date +%s)"
 }
 
 build_opencode() {
@@ -242,9 +249,13 @@ case "${TARGET}" in
         ;;
 esac
 
+# `image prune` and not `rmi -f`: a rebuild that picks up a new agent release
+# leaves the previous image untagged, and running sessions still use it.
+# `rmi -f` would remove their containers along with it; prune skips any image
+# a container uses, so it goes with a later rebuild, after the session ends.
 DANGLING=$("${BUILDER}" images --filter dangling=true -q 2>/dev/null)
 if [[ -n "$DANGLING" ]]; then
     log "Pruning dangling images..."
-    echo "$DANGLING" | xargs "${BUILDER}" rmi -f 2>/dev/null || true
+    "${BUILDER}" image prune -f >/dev/null 2>&1 || true
     log "Done"
 fi

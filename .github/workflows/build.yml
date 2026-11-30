@@ -201,8 +201,40 @@ jobs:
           echo "$out"
           [ "$status" -eq 0 ]
 
+      # Under a session's own filesystem flags, the PrusaSlicer test's: the
+      # entrypoint sets up ~/.local in the tmpfs home on a read-only root, and
+      # without them nothing would exercise that.  The setup is best effort
+      # and only warns when it fails, so the warning fails the step, and so
+      # does a launcher that links anywhere but a claude/versions/ directory
+      # (what `claude doctor` checks), or a ~/.local that is not a writable
+      # directory.  The first run goes through the image's own ENTRYPOINT.  In
+      # the second, bash runs the entrypoint as a child, so its `exec` returns
+      # and the checks see the same tmpfs home.
       - name: Smoke test – claude
-        run: podman run --rm localhost/agent-claude:latest --version
+        run: |
+          flags=(--read-only --cap-drop=ALL --security-opt=no-new-privileges
+            --tmpfs "/tmp:rw,size=1g"
+            --mount "type=tmpfs,destination=/home/agent,tmpfs-size=1g,tmpfs-mode=0755,U=true")
+          status=0
+          out=$(podman run --rm "${flags[@]}" \
+            localhost/agent-claude:latest --version 2>&1) || status=$?
+          echo "$out"
+          [ "$status" -eq 0 ]
+          out2=$(podman run --rm "${flags[@]}" \
+            --entrypoint /bin/bash localhost/agent-claude:latest -c '
+              set -euo pipefail
+              /usr/local/bin/entrypoint.sh --version
+              [[ -d ~/.local && ! -L ~/.local && -w ~/.local ]]
+              target=$(readlink ~/.local/bin/claude)
+              echo "~/.local/bin/claude -> ${target}"
+              [[ "${target%/*}" == */claude/versions && -x "$target" ]]
+            ' 2>&1) || status=$?
+          echo "$out2"
+          [ "$status" -eq 0 ]
+          if grep -q 'could not set up' <<<"${out}${out2}"; then
+            echo "::error::claude-code/entrypoint.sh could not set up ~/.local"
+            exit 1
+          fi
 
       - name: Smoke test – codex
         run: podman run --rm localhost/agent-codex:latest --version
@@ -235,10 +267,42 @@ jobs:
           [ -n "$label" ]
 
       - name: Smoke test – cursor-agent
-        run: podman run --rm localhost/agent-cursor:latest --version
+        run: |
+          status=0
+          out=$(podman run --rm \
+            --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+            --tmpfs /tmp:rw,size=1g \
+            --mount type=tmpfs,destination=/home/agent,tmpfs-size=1g,tmpfs-mode=0755,U=true \
+            localhost/agent-cursor:latest --version 2>&1) || status=$?
+          echo "$out"
+          [ "$status" -eq 0 ]
 
       - name: Smoke test – opencode
         run: podman run --rm localhost/agent-opencode:latest --version
+
+      # Podman fills a session's tmpfs /home/agent with whatever the image
+      # keeps under /home/agent, at every start, so anything an agent image
+      # leaves there costs every session its size in memory.  Claude Code's
+      # installer output did, at ~400 MB.  Run without a tmpfs, du sees exactly
+      # what would be copied.
+      - name: Smoke test – agent images leave /home/agent empty
+        run: |
+          for img in claude codex cursor opencode; do
+            out=$(podman run --rm --entrypoint du \
+              "localhost/agent-${img}:latest" -sk /home/agent)
+            kb=${out%%[[:space:]]*}
+            # Inside `if`, a non-numeric kb would make the test fail as
+            # "false" and let the image pass, so check that first.
+            if ! [[ "$kb" =~ ^[0-9]+$ ]]; then
+              echo "::error::agent-${img}: unexpected du output: ${out}"
+              exit 1
+            fi
+            echo "agent-${img}: /home/agent holds ${kb} KB"
+            if [ "$kb" -ge 1024 ]; then
+              echo "::error::agent-${img} keeps ${kb} KB under /home/agent"
+              exit 1
+            fi
+          done
 
       - name: List built images
         run: podman images | grep -E 'agent-'

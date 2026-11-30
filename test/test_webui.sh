@@ -170,11 +170,12 @@ start_web_session() {
 
     local out="${STAGING}/start-${name}.out" log="${STAGING}/start-${name}.log"
     START_ERROR=""
-    # The tmpfs sizes are ai-sandbox's defaults, and must not be smaller.
-    # Podman copies the image's own /home/agent into the tmpfs when the
-    # container starts, and the claude image still carries its installer's
-    # ~400 MB output there.  Past the tmpfs size, `podman run` itself fails
-    # ("crun: write: No space left on device").
+    # The tmpfs sizes are ai-sandbox's defaults.  Podman copies the image's
+    # own /home/agent into the tmpfs when the container starts, and when that
+    # does not fit, `podman run` itself fails ("crun: write: No space left on
+    # device").  CI keeps that directory nearly empty in every agent image, but
+    # a 256m tmpfs once failed every session here: the claude image carried
+    # ~400 MB of installer output in it.
     if ! podman run -d --rm --name "sandbox-${name}" \
         --userns=keep-id:uid=1000,gid=1000 \
         --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=512 \
