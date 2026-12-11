@@ -7,13 +7,16 @@
 #   ./install.sh --no-build   # install script only, skip image build
 #   ./install.sh --with-web   # install without asking about the web dashboard
 #   ./install.sh --no-prusaslicer  # build the images without PrusaSlicer, without asking
+#   ./install.sh --no-build --with-host-ca  # let sessions trust the host's CAs (e.g. a company's)
 #   ./install.sh --uninstall  # remove everything installed by this script
 #
 # Install:
 #   1. Checks host prerequisites (podman, pasta, git, cgroups v2, python3)
 #   2. Installs ai-sandbox, ai-sandbox-build and ai-sandbox-login-relay to
 #      ~/.local/bin/
-#   3. Copies Containerfiles/entrypoints to ~/.local/share/ai-sandbox/
+#   3. Copies Containerfiles/entrypoints to ~/.local/share/ai-sandbox/, and,
+#      when asked to (default: no on a first install, keep on a reinstall),
+#      the host's CA bundle to ~/.config/ai-sandbox/ca-certs.pem
 #   4. Builds container images via ai-sandbox-build (unless --no-build),
 #      asking first whether to include PrusaSlicer (default: yes on a first
 #      install, what the current images have on a reinstall)
@@ -25,7 +28,8 @@
 #   Stops and removes the web dashboard unit, offers to remove any --web
 #   sessions still running, removes ai-sandbox, ai-sandbox-build,
 #   ai-sandbox-login-relay, ai-sandbox-loader and ai-sandbox-web from
-#   ~/.local/bin, removes build data from ~/.local/share/ai-sandbox/,
+#   ~/.local/bin, removes build data from ~/.local/share/ai-sandbox/ and the
+#   copy of the host's CA bundle,
 #   optionally removes container images and ~/.config/ai-sandbox, and cleans
 #   the PATH line added to the shell profile.
 # =============================================================================
@@ -37,6 +41,13 @@ DATA_DIR="${HOME}/.local/share/ai-sandbox"
 WEB_DIR="${DATA_DIR}/web"
 SYSTEMD_USER_DIR="${HOME}/.config/systemd/user"
 WEB_UNIT="ai-sandbox-web.service"
+# Where ai-sandbox looks for extra CA certificates (its CA_CERTS_FILE), and the
+# host bundles copied there by --with-host-ca, the first one found.
+HOST_CA_FILE="${HOME}/.config/ai-sandbox/ca-certs.pem"
+HOST_CA_BUNDLES=(
+    /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem  # Fedora, RHEL
+    /etc/ssl/certs/ca-certificates.crt                 # Debian, Ubuntu, Gentoo, Arch
+)
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -54,6 +65,7 @@ DO_BUILD=true
 DO_UNINSTALL=false
 DO_WEB=""          # empty = ask
 DO_PRUSASLICER=""  # empty = ask
+DO_HOST_CA=""      # empty = ask
 
 for arg in "$@"; do
     case "$arg" in
@@ -63,21 +75,25 @@ for arg in "$@"; do
         --no-web)    DO_WEB=false ;;
         --with-prusaslicer) DO_PRUSASLICER=true ;;
         --no-prusaslicer|--without-prusaslicer) DO_PRUSASLICER=false ;;
+        --with-host-ca) DO_HOST_CA=true ;;
+        --no-host-ca)   DO_HOST_CA=false ;;
         -h|--help)
-            echo "Usage: $0 [--no-build] [--with-web|--no-web] [--with-prusaslicer|--no-prusaslicer] [--uninstall]"
+            echo "Usage: $0 [--no-build] [--with-web|--no-web] [--with-prusaslicer|--no-prusaslicer] [--with-host-ca|--no-host-ca] [--uninstall]"
             echo ""
             echo "  --no-build   Skip container image build"
             echo "  --with-web   Install the web dashboard without asking"
             echo "  --no-web     Skip the web dashboard"
             echo "  --with-prusaslicer  Include PrusaSlicer in the images without asking"
             echo "  --no-prusaslicer    Build the images without PrusaSlicer (alias: --without-prusaslicer)"
+            echo "  --with-host-ca      Let sessions trust the host's CA certificates (e.g. a company's root)"
+            echo "  --no-host-ca        Do not, and remove a copy made earlier"
             echo "  --uninstall  Remove ai-sandbox, BPF loader, images, and config"
             echo "  -h, --help   Show this help"
             exit 0
             ;;
         *)
             err "Unknown option: ${arg}"
-            echo "Usage: $0 [--no-build] [--with-web|--no-web] [--with-prusaslicer|--no-prusaslicer] [--uninstall]"
+            echo "Usage: $0 [--no-build] [--with-web|--no-web] [--with-prusaslicer|--no-prusaslicer] [--with-host-ca|--no-host-ca] [--uninstall]"
             exit 1
             ;;
     esac
@@ -381,6 +397,109 @@ EOF
         log "Creating ${cursor_dot}/"
         install -d "$cursor_dot"
     fi
+}
+
+# --- Extra CA certificates (optional) ----------------------------------------
+# For endpoints signed by a CA that only the host trusts, typically a company's
+# internal root. The host's whole system bundle is copied, and every session
+# but codex's then gets it as NODE_EXTRA_CA_CERTS, which adds to the agents' own roots
+# rather than replacing them: hence the whole bundle, with no need to find the
+# company's certificate in it. A copy, not a link: ai-sandbox relabels what it
+# mounts, and refuses a symlink. Default: no on a first install; on a
+# reinstall, keep (and refresh) a copy made earlier, so that pressing Enter
+# does not break a working setup. Without a TTY the default applies.
+setup_host_ca() {
+    local have=false ca_answer=""
+    if [[ -d "$HOST_CA_FILE" && ! -L "$HOST_CA_FILE" ]]; then
+        # ai-sandbox refuses it as well; nothing here removes a directory.
+        warn "${HOST_CA_FILE} is a directory, not a file: host CA certificates left alone"
+        return 0
+    fi
+    [[ -e "$HOST_CA_FILE" || -L "$HOST_CA_FILE" ]] && have=true
+
+    if [[ -z "$DO_HOST_CA" ]]; then
+        DO_HOST_CA=$have
+        if [[ -t 0 ]]; then
+            local question="  Let sessions trust this host's CA certificates (for endpoints signed by a company's internal CA)?"
+            if [[ "$have" == true ]]; then
+                question+=" (n removes the current copy)"
+                echo -en "${question} [Y/n] "
+                read -r ca_answer || ca_answer=""
+                case "$ca_answer" in
+                    [nN]*) DO_HOST_CA=false ;;
+                esac
+            else
+                echo -en "${question} [y/N] "
+                read -r ca_answer || ca_answer=""
+                case "$ca_answer" in
+                    [yY]*) DO_HOST_CA=true ;;
+                esac
+            fi
+        fi
+    fi
+
+    if [[ "$DO_HOST_CA" != true ]]; then
+        if [[ "$have" == true ]]; then
+            rm -f "$HOST_CA_FILE"
+            log "Removed ${HOST_CA_FILE}: new sessions no longer get the host's CA certificates"
+        else
+            info "Host CA certificates not passed to sessions (add them with: ./install.sh --no-build --with-host-ca)"
+        fi
+        return 0
+    fi
+
+    local bundle="" candidate count
+    for candidate in "${HOST_CA_BUNDLES[@]}"; do
+        if [[ -f "$candidate" && -r "$candidate" ]]; then
+            bundle="$candidate"
+            break
+        fi
+    done
+    if [[ -z "$bundle" ]]; then
+        warn "No system CA bundle found (looked for: ${HOST_CA_BUNDLES[*]})"
+        if [[ "$have" == true ]]; then
+            warn "The earlier copy in ${HOST_CA_FILE} is kept, not refreshed"
+        else
+            warn "Host CA certificates not set up"
+        fi
+        return 0
+    fi
+
+    # Written beside it and renamed over it, so that a session starting
+    # meanwhile finds the old file or the new one, never none or half of one.
+    # Checked as ai-sandbox checks it, which would otherwise refuse every
+    # session. An optional step: a failure here warns, it does not end the
+    # install.
+    local tmp problem=""
+    if ! tmp=$(mktemp "${HOST_CA_FILE}.XXXXXX") \
+            || ! cp "$bundle" "$tmp" || ! chmod 644 "$tmp"; then
+        [[ -n "${tmp:-}" ]] && rm -f "$tmp"
+        warn "Could not copy ${bundle} to ${HOST_CA_FILE}: host CA certificates not set up"
+        return 0
+    fi
+    count=$(grep -c -- '-----BEGIN CERTIFICATE-----' "$tmp" || true)
+    if [[ "$count" -eq 0 ]]; then
+        problem="holds no PEM certificate"
+    elif grep -q 'PRIVATE KEY-----' "$tmp"; then
+        problem="contains a private key"
+    fi
+    if [[ -n "$problem" ]]; then
+        rm -f "$tmp"
+        warn "${bundle} ${problem}: host CA certificates not set up"
+        if [[ "$have" == true ]]; then
+            warn "The earlier copy in ${HOST_CA_FILE} is kept, not refreshed"
+        fi
+        return 0
+    fi
+    # mv would move the file into the directory a link points to, rather than
+    # replace the link; and ai-sandbox refuses a link anyway.
+    if [[ -L "$HOST_CA_FILE" ]]; then
+        rm -f "$HOST_CA_FILE"
+    fi
+    mv -f "$tmp" "$HOST_CA_FILE"
+    log "Copied ${bundle} to ${HOST_CA_FILE} (${count} certificates)"
+    info "Sessions get it as NODE_EXTRA_CA_CERTS: opencode, Claude Code and Cursor Agent read it; codex does not."
+    info "Re-run install.sh to refresh the copy after the host's CAs change (sessions already running keep theirs)."
 }
 
 # --- Build container images ---------------------------------------------------
@@ -707,7 +826,15 @@ do_uninstall() {
         removed=1
     fi
 
-    # 5. Container images
+    # 5. The copy of the host's CA bundle (--with-host-ca): install.sh's own
+    # file, made from the host's (README "Extra CA certificates").
+    if [[ -f "$HOST_CA_FILE" || -L "$HOST_CA_FILE" ]]; then
+        rm -f "$HOST_CA_FILE"
+        log "Removed ${HOST_CA_FILE}"
+        removed=1
+    fi
+
+    # 6. Container images
     if command -v podman >/dev/null 2>&1; then
         local images=()
         for img in agent-base agent-claude agent-codex agent-cursor agent-opencode; do
@@ -735,7 +862,7 @@ do_uninstall() {
         fi
     fi
 
-    # 6. Config directory
+    # 7. Config directory
     if [[ -d "${HOME}/.config/ai-sandbox" ]]; then
         echo ""
         warn "Found config directory: ~/.config/ai-sandbox/"
@@ -750,7 +877,7 @@ do_uninstall() {
         fi
     fi
 
-    # 7. Clean PATH line from shell profile
+    # 8. Clean PATH line from shell profile
     local profile
     profile="$(detect_shell_profile)"
     if [[ -f "$profile" ]] && grep -qF '# Added by ai-sandbox install.sh' "$profile" 2>/dev/null; then
@@ -808,6 +935,7 @@ check_prerequisites
 install_script
 install_build_data
 ensure_host_dirs
+setup_host_ca
 echo ""
 
 # 3. Build container images (unless --no-build)

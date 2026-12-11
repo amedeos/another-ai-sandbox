@@ -56,6 +56,12 @@
 #   AI_SANDBOX_OPENCODE_BASE_URL=https://ollama.com/v1
 #   AI_SANDBOX_OPENCODE_MODEL=glm-5.2:cloud
 # and overridden per run with --base-url / --model.
+#
+# For an endpoint signed by a CA only the host trusts (a company's internal
+# root), `install.sh --with-host-ca` copies the host's CA bundle to
+# ~/.config/ai-sandbox/ca-certs.pem; every session then gets it as
+# NODE_EXTRA_CA_CERTS (opencode, Claude Code, Cursor Agent; not codex, which
+# does not read it).
 # =============================================================================
 set -euo pipefail
 
@@ -69,6 +75,8 @@ TMPFS_HOME_SIZE="1g"
 NETWORK_MODE="pasta"           # "pasta" (fast, recommended) or "slirp4netns"
 DNS="${AI_SANDBOX_DNS:-1.1.1.1}"  # override with AI_SANDBOX_DNS env var or --dns flag
 ENV_FILE="${HOME}/.config/ai-sandbox/env"
+CA_CERTS_FILE="${HOME}/.config/ai-sandbox/ca-certs.pem"  # optional: install.sh --with-host-ca
+CA_CERTS_TARGET="/etc/ai-sandbox/ca-certs.pem"           # where sessions see it
 OPENCODE_BASE_URL_DEFAULT="https://ollama.com/v1"   # any OpenAI-compatible endpoint; Ollama Cloud by default
 OPENCODE_MODEL_DEFAULT="glm-5.2:cloud"
 BLOCKED_COMMANDS=""    # Space-separated list of "binary:arg1" pairs, e.g. "git:push git:push --force"
@@ -928,6 +936,35 @@ if [[ "$AGENT" == "opencode" ]]; then
     fi
 fi
 
+# --- Resolve extra CA certificates ----------------------------------------------
+# Optional, see the header. Checked here, before anything is started. Not for
+# codex: it does not read NODE_EXTRA_CA_CERTS, so the file is not mounted there,
+# and a broken one must not stop codex or its sign-in.
+CA_CERTS_COUNT=0
+if [[ "$AGENT" != "codex" ]] && [[ -e "$CA_CERTS_FILE" || -L "$CA_CERTS_FILE" ]]; then
+    ca_error=""
+    ca_hint="Remove it, or recreate it by running install.sh --no-build --with-host-ca in the ai-sandbox checkout."
+    if [[ -L "$CA_CERTS_FILE" ]]; then
+        # The mount below relabels what it mounts (:z), and through a link that
+        # could be a system file of the host, such as its own CA bundle.
+        ca_error="is a symlink; copy the file instead (install.sh --with-host-ca does)"
+    elif [[ ! -f "$CA_CERTS_FILE" || ! -r "$CA_CERTS_FILE" ]]; then
+        ca_error="is not a readable file"
+        ca_hint="Remove it (install.sh leaves anything but a file alone)."
+    elif grep -q 'PRIVATE KEY-----' "$CA_CERTS_FILE"; then
+        # Everything mounted is readable by the agent.
+        ca_error="contains a private key; only certificates belong there"
+    else
+        CA_CERTS_COUNT=$(grep -c -- '-----BEGIN CERTIFICATE-----' "$CA_CERTS_FILE" || true)
+        [[ "$CA_CERTS_COUNT" -gt 0 ]] || ca_error="contains no PEM certificate"
+    fi
+    if [[ -n "$ca_error" ]]; then
+        echo -e "${RED}Error: ${CA_CERTS_FILE} ${ca_error}.${NC}" >&2
+        echo "$ca_hint" >&2
+        exit 1
+    fi
+fi
+
 # Codex's ChatGPT sign-in cannot complete from inside the container on its own
 # (see codex_login), so ai-sandbox runs it: on --login, and before a plain
 # interactive session that has neither an API key nor a login yet. Not when
@@ -1244,6 +1281,21 @@ if [[ "$AGENT" == "opencode" ]]; then
     CMD+=(-v "${OPENCODE_STATE_DIR}/cache:/state/cache:Z")
 fi
 
+# === EXTRA CA CERTIFICATES (checked above) ===
+# NODE_EXTRA_CA_CERTS adds these to the agent's own roots rather than replacing
+# them, so a whole host bundle is fine. Node and Bun read it: opencode (whose
+# documentation names it for private CAs), Claude Code and Cursor Agent; codex
+# (skipped above), curl, git and pip do not. SSL_CERT_FILE is left alone on
+# purpose: for OpenSSL it replaces the image's bundle instead of adding to it,
+# and a copy of the host's would go stale. :z, not :Z, because every session
+# mounts the same file; it is ai-sandbox's own copy, so no host file of anyone
+# else's is relabelled.
+# Passed with -e, so the agent gets it through PID 1 and zellij, --web included.
+if [[ "$CA_CERTS_COUNT" -gt 0 ]]; then
+    CMD+=(-v "${CA_CERTS_FILE}:${CA_CERTS_TARGET}:ro,z")
+    CMD+=(-e "NODE_EXTRA_CA_CERTS=${CA_CERTS_TARGET}")
+fi
+
 # === GIT: pass user.name and user.email for commits ===
 GIT_USER=$(git config --global user.name 2>/dev/null || true)
 GIT_EMAIL=$(git config --global user.email 2>/dev/null || true)
@@ -1353,6 +1405,9 @@ echo -e "  Network:   $("${NETWORK_OFF}" && echo 'DISABLED' || echo "${NETWORK_M
 if [[ "$AGENT" == "opencode" ]]; then
     echo -e "  Endpoint:  ${AI_SANDBOX_OPENCODE_BASE_URL}"
     echo -e "  Model:     ${AI_SANDBOX_OPENCODE_MODEL}"
+fi
+if [[ "$CA_CERTS_COUNT" -gt 0 ]]; then
+    echo -e "  CA certs:  ~/.config/ai-sandbox/ca-certs.pem (${CA_CERTS_COUNT}, as NODE_EXTRA_CA_CERTS)"
 fi
 if [[ "$AGENT" == "codex" ]]; then
     echo -e "  Codex:     home ~/.config/ai-sandbox/codex (not the host's ~/.codex)"
