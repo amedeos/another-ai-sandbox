@@ -96,6 +96,8 @@ The `install.sh` script handles the full setup:
 ./install.sh --no-web     # skip the web dashboard
 ./install.sh --no-prusaslicer    # build the images without PrusaSlicer, without being asked
 ./install.sh --with-prusaslicer  # include it without being asked
+./install.sh --with-host-ca      # let sessions trust the host's CAs (see below), without being asked
+./install.sh --no-host-ca        # do not, and remove a copy made earlier
 ./install.sh --uninstall  # remove everything (binaries, images, config, PATH entry)
 ```
 
@@ -104,13 +106,25 @@ What it does:
 1. **Checks host prerequisites** — verifies podman, pasta/passt, git, realpath, cgroups v2, sudo, python3 and a systemd user manager are available. Stops on missing required dependencies; warns on optional ones.
 2. **Installs `ai-sandbox` and `ai-sandbox-build`** to `~/.local/bin/`.
 3. **Copies Containerfiles and entrypoints** to `~/.local/share/ai-sandbox/`.
-4. **Creates `~/.config/ai-sandbox/`** and a template `env` file (mode 600) if they don't exist.
+4. **Creates `~/.config/ai-sandbox/`** and a template `env` file (mode 600) if they don't exist. It then asks whether sessions should trust the host's [extra CA certificates](#extra-ca-certificates): **no** on a first install, and on a reinstall whatever was chosen before.
 5. **Builds container images** via `ai-sandbox-build all` (skip with `--no-build`). It first asks whether to include [PrusaSlicer](#prusaslicer-optional): the default is **yes** on a first install, and on a reinstall whatever the current images have, so pressing Enter keeps it. Without a terminal to ask on, that default is taken. If the base image fails to build with PrusaSlicer, the installer warns and builds it without.
 6. **Builds the BPF loader** if the toolchain and kernel support are detected (clang, bpftool, libbpf, BTF, BPF LSM). This is optional — ai-sandbox works without it.
 7. **Installs the [web UI](#web-ui)** (optional): `ai-sandbox-web`, its browser assets — downloaded once and verified against pinned SHA256 hashes — and a systemd user unit it offers to enable. A failed or mismatched download leaves the dashboard uninstalled with a warning rather than aborting the install.
 8. **Checks PATH** — if `~/.local/bin` is not in your `$PATH`, offers to add it to your shell profile.
 
-To uninstall, `--uninstall` stops and removes the web dashboard unit, offers to remove any `--web` sessions still running (they are the only containers that can outlive the shell that started them), removes `~/.local/bin/ai-sandbox`, `ai-sandbox-build`, `ai-sandbox-loader` and `ai-sandbox-web`, and `~/.local/share/ai-sandbox/`, then interactively offers to remove container images, `~/.config/ai-sandbox/`, and the PATH entry from your shell profile.
+To uninstall, `--uninstall` stops and removes the web dashboard unit, offers to remove any `--web` sessions still running (they are the only containers that can outlive the shell that started them), removes `~/.local/bin/ai-sandbox`, `ai-sandbox-build`, `ai-sandbox-loader` and `ai-sandbox-web`, `~/.local/share/ai-sandbox/` and the copy of the host's CA bundle, then interactively offers to remove container images, `~/.config/ai-sandbox/`, and the PATH entry from your shell profile.
+
+### Extra CA certificates
+
+An endpoint whose certificate comes from a company's internal CA fails inside the sandbox with `unable to get local issuer certificate`, even when the host reaches it: the images trust only the public CAs that Fedora ships. Opt in on such a host:
+
+```bash
+./install.sh --no-build --with-host-ca
+```
+
+This copies the host's system CA bundle (`/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, or `/etc/ssl/certs/ca-certificates.crt`) to `~/.config/ai-sandbox/ca-certs.pem`. Every session except codex's then gets it, read-only, as `NODE_EXTRA_CA_CERTS`, which the startup banner reports. That variable adds to the agent's own CAs rather than replacing them, which is why the whole bundle can go in, without having to pick the company's certificate out of it. No image is rebuilt.
+
+It is read by Node and Bun, so by **opencode** (whose documentation names it for private CAs), Claude Code and Cursor Agent. Codex does not read it, so its sessions do not get the file at all; `curl`, `git` or `pip` run inside the container do not read it either. The file belongs to install.sh: re-run install.sh to refresh it after the host's CAs change, and `--no-host-ca` to remove it; sessions already running keep the file they started with. A file placed there by hand is replaced or removed the same way. ai-sandbox refuses to start a session if the file is a symlink (its mount relabels the target, which could be a system file), contains a private key (the agent can read it) or holds no certificate.
 
 ## Security Model
 
@@ -128,6 +142,7 @@ Every container is launched with the following hardening measures:
 | `--tmpfs /tmp`                | Temporary writable area, destroyed at session end          |
 | `--mount type=tmpfs,dst=/home/agent` | Agent home on tmpfs (mode 0755), destroyed at session end |
 | Bind mount only `/workspace/<name>` | Agent sees ONLY the directories you passed in               |
+| Extra CA certificates (opt-in) | With `install.sh --with-host-ca`, also the host's CA bundle, read-only at `/etc/ai-sandbox/ca-certs.pem` (not for codex; see [Extra CA certificates](#extra-ca-certificates)) |
 | BPF LSM command blocker       | Blocks specific commands (e.g. git push) inside the container via eBPF |
 | No published ports            | The web UI never publishes a container port; it reaches sessions via `podman exec` |
 | Codex sign-in relay           | Only while a Codex sign-in runs, `ai-sandbox-login-relay` listens on the host's `127.0.0.1:1455` and hands the browser's OAuth callback to the sign-in container via `podman exec` |
